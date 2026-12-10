@@ -25,7 +25,7 @@ DATETIME_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2})[ T]((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?)(?:\s?(?:Z|[+-]\d{2}(?::?\d{2})?))?"
 )
 BOOL_VALUES = frozenset({"true", "false", "t", "f"})
-IDENTIFIER_NAME_RE = re.compile(r"(?:^|_)(?:id|code|badge)$")
+IDENTIFIER_NAME_RE = re.compile(r"(?:^|_)(?:id|code|badge|name)$")
 FREE_TEXT_NAME_RE = re.compile(r"(?:^|_)(?:comment|description|note|remark|commentaire)s?$")
 
 MAX_CATEGORIES = 20  # au-delà, une colonne texte n'est plus considérée comme catégorielle
@@ -167,7 +167,7 @@ def _decide(p: ColumnProfile) -> tuple[str, str, str, str, str, float, list[str]
     if n == 0:
         return "text", "UNKNOWN", "R0", "colonne sans aucune valeur non vide", "text", 1.0, [], True
     if IDENTIFIER_NAME_RE.search(p.name):
-        return "text", "IDENTIFIER", "R1", "nom en _id / _code / _badge : identifiant, conservé en texte", "text", 1.0, [], False
+        return "text", "IDENTIFIER", "R1", "nom en _id / _code / _badge / _name : identifiant, conservé en texte", "text", 1.0, [], False
     if FREE_TEXT_NAME_RE.search(p.name):
         return "text", "FREE_TEXT", "R2", "nom évoquant un commentaire ou une description", "text", 1.0, [], False
     if p.matches["bool"] == n:
