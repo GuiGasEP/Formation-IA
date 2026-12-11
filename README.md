@@ -15,6 +15,8 @@
 
 ---
 
+> **Bronze puis Silver :** ce dépôt contient la couche Bronze (ci-dessous) et la couche [Silver en 3FN](#-la-couche-silver-3fn-traçable-sans-imputation).
+
 ## 🎯 Le projet
 
 Indusense fabrique des vis par **frappe à froid** sur un parc de 15 machines équipées de capteurs IoT (température, pression, tension, rotation, pièces produites, relevés toutes les heures). Un retard de livraison coûte cher : l'objectif à terme est de **prédire un arrêt non planifié dans les 48 h**.
@@ -117,7 +119,8 @@ Un [`Makefile`](Makefile) regroupe les commandes ci-dessus :
 
 ```text
 .
-├── Bronze.ipynb              # notebook de l'atelier (exécuté)
+├── Bronze.ipynb              # notebook de l'atelier Bronze (exécuté)
+├── Silver.ipynb              # notebook de l'atelier Silver (exécuté)
 ├── bronze/
 │   ├── contract.py           # fichiers, champs, volumes attendus, versions des règles
 │   ├── sources.py            # lecture CSV en flux, extraction des INSERT (sqlglot)
@@ -126,6 +129,13 @@ Un [`Makefile`](Makefile) regroupe les commandes ci-dessus :
 │   ├── ingest.py             # ingestion par lots (CLI : --check)
 │   ├── report.py             # rapport Markdown d'un lot
 │   └── explore.py            # exploration visuelle en lecture seule
+├── silver/
+│   ├── contract.py           # constantes, lecture de config/silver/rules.yml
+│   ├── models.py             # modèles SQLAlchemy du schéma silver (3FN)
+│   ├── rules.py              # conversions pures texte -> type (sans accès base)
+│   ├── build.py              # lecture Bronze, transformation, chargement, bilan (CLI : --check)
+│   └── impute.py             # temps B : estimations causales (dernière valeur connue antérieure)
+├── config/silver/rules.yml   # contrat des règles Silver (versionné)
 ├── alembic/                  # migrations versionnées
 ├── datas/                    # sources (CSV et SQL)
 ├── pitchs/                   # contexte métier et énoncé du TP
@@ -133,6 +143,42 @@ Un [`Makefile`](Makefile) regroupe les commandes ci-dessus :
 ├── Makefile
 └── .env.example              # modèle de configuration
 ```
+
+## 🥈 La couche Silver (3FN, traçable, sans imputation)
+
+Le notebook [`Silver.ipynb`](Silver.ipynb) suit l'énoncé [`pitchs/sp1-tp2-to_sliver.md`](pitchs/sp1-tp2-to_sliver.md) : temps A (structurer et qualifier), réponses du métier, puis temps B (imputer). Il appelle le package `silver/`, le même code que `make silver-build`.
+
+| Principe | Mise en œuvre |
+| --- | --- |
+| **3FN motivée** | Dépendances fonctionnelles **testées sur les données** : `shift` (fonction de l'heure) et `action_type` (fonction du type) ne sont pas recopiés mais reconstitués par des vues, après confirmation du métier. `description` est **conservée** (saisie à la main). Le build refuse de charger si une seule ligne viole une dérivation. |
+| **`batch_id` et hash suivent la ligne** | Une table `silver.<entité>_source` par entité : `(batch_id, source_record_index, row_checksum)` avec **clé étrangère réelle** vers le Bronze. Une ligne Silver issue de plusieurs lots a plusieurs sources. |
+| **Tout est tracé** | `silver.transformation_log` (une ligne par règle : avant/après, lignes touchées, échecs, justification, validation métier), `silver.dedup_log`, `silver.missing_value`, `silver.quarantine`, `silver.value_override` (valeurs modifiées par décision métier). Règles versionnées dans [`config/silver/rules.yml`](config/silver/rules.yml) (`silver-rules-v2`). |
+| **Déduplication** | Copies exactes (même `row_checksum`, ex. même fichier ingéré deux fois) : fusionnées et loguées. Même (machine, heure) mais valeurs différentes : on garde la **dernière ligne reçue**, dont les cellules vides sont complétées par la **dernière valeur non vide** (réponse métier Q1) ; chaque ligne remplacée est loguée (`ABSORBE_REMPLACE`) et reste liée à la ligne Silver, chaque cellule complétée est tracée dans `silver.value_override`. |
+| **Temps** | Tous les instants sont en **UTC** (`TIMESTAMPTZ` : `observed_at`, `occurred_at`, `maintenance_at`), confirmé par le métier (Q2). |
+| **Machine d'une intervention** | Celle de l'**incident**, qui fait foi (Q3) : 24 corrections tracées dans `silver.value_override`, cohérence garantie par une clé étrangère composite. |
+| **Imputation (temps B)** | Un champ vide devient `NULL` **seulement en Silver**, expliqué dans le registre des manquants. Les absences de mesures (capteur défaillant, Q11) sont estimées par la **dernière valeur connue antérieure**, **sans plafond de durée** (Q15), dans une table **séparée** (`silver.measurement_estimate`) : strictement causale, avec source, âge et `was_missing`. Si la machine est **à l'arrêt** (en maintenance ou production à 0), la mesure est sans objet : elle n'est **pas estimée** et la raison est inscrite dans `silver.imputation_skip`. `silver.telemetry` n'est jamais écrasée. |
+| **Confidentialité** | Opérateurs pseudonymisés (HMAC-SHA256, sel `SILVER_PSEUDONYM_SALT`) ; commentaire libre isolé dans `incident_comment`. Le badge est peu fiable (Q10) : jamais une clé. **Personne ne lit `silver.operator` ni `silver.incident_comment`** (Q14) : aucun privilège `PUBLIC` et sécurité au niveau des lignes forcée sans politique de lecture. Limite : un superutilisateur PostgreSQL (le compte `indusense` de `docker-compose`) la contourne ; en production, faire tourner le pipeline sous un rôle non superutilisateur. Les noms et commentaires en clair restent dans le Bronze. |
+
+| Table / vue | Rôle |
+| --- | --- |
+| `machine`, `telemetry`, `incident`, `maintenance`, `operator`, `incident_comment` | entités 3FN typées |
+| `ref_shift_hour`, `ref_shift`, `ref_maintenance_type` | valeurs dérivées (heure -> équipe, type -> action) |
+| `machine_source`, `telemetry_source`, `incident_source`, `maintenance_source` | provenance Bronze |
+| `run`, `run_batch` | manifeste d'une construction (lots lus, version des règles et du code, publication) |
+| `measurement_estimate`, `imputation_decision`, `imputation_skip` | estimations du temps B, politique d'imputation, absences volontairement non estimées (avec la raison) |
+| `v_incident`, `v_maintenance`, `v_telemetry_publiee`, `v_telemetry_completee`, `v_arret_non_planifie` | vues (équipe, type d'action, télémétrie publiée, **mesure observée sinon estimée** avec `*_was_missing` et `machine_a_l_arret`, **pannes = interventions réactives**) |
+
+```bash
+uv run --env-file .env alembic upgrade head   # schéma silver (4 migrations), Bronze intact
+make silver-check                             # lit, vérifie, transforme en mémoire : n'écrit rien
+make silver-build                             # construit le Silver puis applique le temps B (tous les lots SUCCEEDED ; --replace)
+make silver-build batch=<UUID>,<UUID>         # ... ou depuis des lots choisis
+make silver-impute                            # relance seulement le temps B sur le Silver courant
+```
+
+La variable `SILVER_PSEUDONYM_SALT` est obligatoire (voir [`.env.example`](.env.example)). Les artefacts d'une construction (manifeste, journaux, registres, figures) sont écrits dans `artifacts/silver/<silver_run_id>/` (non versionné).
+
+**Questions et réponses du métier :** [`pitchs/sp1-tp2-reponses-metier.md`](pitchs/sp1-tp2-reponses-metier.md) consigne chaque question, les réponses du 11 décembre, la décision appliquée et où la vérifier. Toutes les questions sont répondues et plus aucune règle n'attend de validation : la construction du Silver est `PUBLIE` (statut calculé à partir de `config/silver/rules.yml`). Les pannes (arrêts non planifiés) sont les interventions réactives, datées au début de l'incident lié (vue `silver.v_arret_non_planifie`).
 
 ## 🔍 Quelques constats sur les données
 

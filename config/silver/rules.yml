@@ -1,0 +1,349 @@
+# Contrat de transformation Bronze -> Silver (versionné, déterministe).
+# Le pipeline n'est JAMAIS piloté par un prompt libre : un LLM peut aider à écrire ces règles,
+# mais ce sont elles, relues et versionnées, que le code exécute et journalise.
+#
+# v4 (11 décembre, 16 h) : Q14 (personne ne lit operator / incident_comment), Q17 (date = début de l'incident), Q18.
+# v3 (15 h 50) : Q1 « dernière valeur non vide », Q13, Q15 (pas de plafond), Q16, arrêt machine.
+#
+# Champs d'une règle :
+#   id / version   identifiant stable et version de la règle (reportés dans silver.transformation_log)
+#   kind           famille d'action (TYPAGE, NORMALISATION, NULLIFICATION, DERIVATION,
+#                  SUPPRESSION_COLONNE, PSEUDONYMISATION, DEDUPLICATION, RAPPROCHEMENT,
+#                  CORRECTION, CONTROLE, IMPUTATION)
+#   justification  pourquoi on le fait
+#   validation     etat de la validation métier : VALIDE | A_CONFIRMER | SANS_OBJET
+version: silver-rules-v4
+
+# Paramètres de politique : seuls leviers qui changent le résultat sans modifier le code.
+policies:
+  # keep_last_non_null_v1 : à même (machine, heure), on garde la DERNIÈRE ligne reçue ; une cellule vide de cette
+  #                ligne est complétée par la dernière valeur NON VIDE des lignes reçues avant elle (réponse Q1).
+  # keep_last_v1 : dernière ligne reçue, gardée entière (NULL compris). Remplacée par la règle ci-dessus.
+  # pending      : tout est chargé, les conflits sont EN_ATTENTE et exclus de la vue publiée.
+  # mean_v1      : consolide chaque groupe en UNE ligne (moyenne des valeurs présentes). Non retenu par le métier.
+  near_duplicate_telemetry: keep_last_non_null_v1
+  # Un lot PARTIAL demande une décision humaine : refusé par défaut.
+  allow_partial_batches: false
+
+# Équipes (3x8) : l'heure (UTC) détermine l'équipe. Confirmé par le métier (Q6).
+shift_hours:
+  nuit: [22, 23, 0, 1, 2, 3, 4, 5]
+  matin: [6, 7, 8, 9, 10, 11, 12, 13]
+  apres-midi: [14, 15, 16, 17, 18, 19, 20, 21]
+
+# Type d'intervention -> type d'action. Confirmé : seulement proactif et réactif (Q7).
+maintenance_types:
+  proactive: changement_programme
+  reactive: changement_suite_panne
+
+# Modèle observé des libellés de maintenance, à titre INFORMATIF : le libellé est saisi à la main (Q8),
+# il est donc conservé tel quel et n'est plus dérivé.
+description_templates:
+  proactive: "Remplacement programmé {component}"
+  reactive: "Intervention corrective après {related_incident_id}"
+
+# Domaines documentés (énoncé / DDL source). Hors domaine => NULL + trace, jamais correction silencieuse.
+domains:
+  criticality: [LOW, MEDIUM, HIGH]
+  maintenance_type: [proactive, reactive]
+  severity: [1, 2, 3, 4, 5]
+
+# Temps B : imputation (réponses Q11, Q15, Q16). Une estimation n'est JAMAIS écrite dans silver.telemetry :
+# elle vit dans silver.measurement_estimate, avec la valeur d'origine absente (was_missing) et sa source.
+imputation:
+  method: locf_v2            # dernière valeur connue ANTÉRIEURE (voisin passé le plus proche), même machine
+  source_question: Q11
+  usage: descriptif_et_alerte_causal
+  # Q15 : pas de plafond de durée (null = aucun plafond). La durée reportée reste enregistrée (gap_hours).
+  variables:
+    temperature_c: {max_gap_hours: null}
+    pressure_bar: {max_gap_hours: null}
+    rotation_mean_rpm: {max_gap_hours: null}
+  # Machine à l'arrêt (hypothèse validée par le métier à 15 h 50) : en maintenance OU production à 0.
+  # Une absence pendant un arrêt est « sans objet » : elle n'est pas estimée.
+  machine_stopped:
+    in_maintenance: true      # observed_at dans [maintenance_at, maintenance_at + duration_hours[
+    zero_production: true     # pieces_produced = 0
+    # Réponse Q18 : après un arrêt, on ne reporte pas une mesure d'AVANT l'arrêt.
+    break_continuity: true
+
+# Q16 : un arrêt machine non planifié (une panne) est une intervention RÉACTIVE.
+# Q17 : sa date est le début de l'INCIDENT lié.
+unplanned_stop:
+  maintenance_type: reactive
+  date: incident
+
+rules:
+  # ------------------------------------------------------------------ typage
+  - id: R01-TYPE-DECIMAL
+    version: 1
+    kind: TYPAGE
+    justification: >-
+      Les mesures sont stockées en texte dans le Bronze. NUMERIC(10,3) conserve exactement les 3 décimales
+      sources (pas de flottant binaire) et permet les calculs. Une valeur non numérique ou avec plus de
+      3 décimales n'est PAS arrondie : elle devient NULL et est tracée comme échec de conversion.
+    validation: VALIDE
+  - id: R02-TYPE-INT
+    version: 1
+    kind: TYPAGE
+    justification: >-
+      Quantités entières (pièces produites, capacités, gravité) converties en entier. Aucune conversion
+      d'identifiant : `machine_code` et `incident_id` restent du texte.
+    validation: VALIDE
+  - id: R03-TYPE-BOOL
+    version: 2
+    kind: TYPAGE
+    justification: >-
+      Drapeaux `type_*` codés '0'/'1' dans la source : convertis en booléens. Toute autre valeur est un échec
+      de conversion tracé. Réponse Q9 : '0' signifie « non signalé » ou « non renseigné ».
+    validation: VALIDE
+  - id: R04-TYPE-DATE
+    version: 1
+    kind: TYPAGE
+    justification: Date de mise en service au format ISO AAAA-MM-JJ convertie en DATE.
+    validation: VALIDE
+  - id: R05-TIME-UTC
+    version: 2
+    kind: TYPAGE
+    justification: >-
+      `timestamp` de télémétrie sans fuseau explicite : réponse Q2, toutes les heures sont en UTC (décalage 0).
+      Converti en TIMESTAMPTZ (colonne `observed_at`), l'UTC étant posé par RÈGLE MÉTIER et non deviné.
+      v1 stockait un instant sans fuseau (`observed_at_local`).
+    validation: VALIDE
+  - id: R06-TIME-INCIDENT
+    version: 2
+    kind: TYPAGE
+    justification: >-
+      `date` + `time` de l'incident fusionnés en un seul instant UTC `occurred_at` (TIMESTAMPTZ) : deux
+      morceaux d'un même instant, fuseau UTC confirmé (Q2). v1 : `occurred_at_local` sans fuseau.
+    validation: VALIDE
+  - id: R07-TIME-UTC
+    version: 2
+    kind: TYPAGE
+    justification: >-
+      `maintenance_at` porte un décalage explicite (+00) : stocké en TIMESTAMPTZ, tel quel. Plus aucun
+      décalage à appliquer pour le rapprocher de la télémétrie et des incidents : tout est en UTC (Q2).
+    validation: VALIDE
+  # ------------------------------------------------------------------ absences
+  - id: R08-EMPTY-NULL
+    version: 1
+    kind: NULLIFICATION
+    justification: >-
+      Un champ CSV vide ('') devient NULL en Silver, SEULEMENT en Silver : le Bronze garde la chaîne vide.
+      Chaque NULL créé est inscrit dans silver.missing_value avec sa cause (CSV_VIDE, NULL_SQL ou
+      ECHEC_CONVERSION) et un lien vers la ligne Bronze.
+    validation: VALIDE
+  - id: R09-NO-SENTINEL
+    version: 1
+    kind: CONTROLE
+    justification: >-
+      Aucun code d'absence ('NA', '0', '-999', ...) n'est interprété comme une absence sans règle validée.
+      Une valeur de ce type est un échec de conversion à examiner, jamais un 0 ni un NULL silencieux.
+    validation: VALIDE
+  # ------------------------------------------------------------------ identifiants et catégories
+  - id: R10-ID-TEXT
+    version: 1
+    kind: NORMALISATION
+    justification: >-
+      Identifiants conservés en texte (suppression des espaces seulement). `maintenance_id` est un entier
+      défini ainsi par le DDL source (INTEGER PRIMARY KEY), ce n'est pas une inférence.
+    validation: VALIDE
+  - id: R11-NORM-CATEGORIES
+    version: 1
+    kind: NORMALISATION
+    justification: >-
+      Espaces de bord retirés ; casse unifiée seulement quand la nomenclature l'impose (criticité en
+      majuscules, type de maintenance en minuscules). Valeur hors nomenclature => NULL + trace.
+    validation: VALIDE
+  - id: R12-MACHINE-LINK
+    version: 1
+    kind: RAPPROCHEMENT
+    justification: >-
+      `machine_id` (télémétrie, incidents) est rapproché de `machine_code` (référentiel) par égalité stricte
+      après suppression des espaces. Les orphelins sont mis en quarantaine (silver.quarantine) au lieu de
+      disparaître via un JOIN interne.
+    validation: VALIDE
+  # ------------------------------------------------------------------ confidentialité
+  - id: R13-PSEUDONYMIZE
+    version: 3
+    kind: PSEUDONYMISATION
+    justification: >-
+      Nom et badge d'opérateur ne sont jamais copiés en clair dans Silver : HMAC-SHA256 avec un sel secret
+      (variable SILVER_PSEUDONYM_SALT), tronqué à 16 caractères hexadécimaux. Réponse Q10 : un badge partagé
+      par deux noms est une erreur de saisie ou un échange de badges : le badge n'est donc pas fiable et
+      n'est JAMAIS utilisé comme clé ; l'opérateur est identifié par son nom. Réponse Q14 : personne ne lit la
+      table silver.operator (R32).
+    validation: VALIDE
+  - id: R14-COMMENT-ISOLATED
+    version: 2
+    kind: DERIVATION
+    justification: >-
+      Le commentaire libre est isolé dans silver.incident_comment (relation 1:1) pour pouvoir restreindre
+      l'accès à cette seule table. Il n'est pas affiché dans les rapports. Réponse Q14 : personne ne lit cette
+      table (R32).
+    validation: VALIDE
+  - id: R32-ACCESS-NOBODY
+    version: 1
+    kind: CONTROLE
+    justification: >-
+      Réponse Q14 : personne n'a le droit de lire silver.operator ni silver.incident_comment. Mise en œuvre :
+      aucun privilège pour PUBLIC et sécurité au niveau des lignes (RLS) FORCÉE sans aucune politique de lecture,
+      donc toute lecture renvoie 0 ligne à tout rôle sans privilège de superutilisateur. Le pipeline y écrit
+      seulement (politique d'insertion). LIMITE : un superutilisateur PostgreSQL (le compte `indusense` de
+      docker-compose, utilisé par le pipeline et pgAdmin) contourne toujours la RLS ; en production, faire tourner
+      le pipeline sous un rôle propriétaire non-superutilisateur.
+    validation: VALIDE
+  # ------------------------------------------------------------------ 3FN : colonnes non recopiées / conservées
+  - id: R15-DROP-SHIFT
+    version: 2
+    kind: SUPPRESSION_COLONNE
+    justification: >-
+      L'équipe (`shift`) est fonction de l'heure de l'incident (dépendance transitive
+      incident_id -> heure -> équipe), confirmé par le métier (Q6 : toujours aux mêmes heures). Elle n'est pas
+      recopiée : table silver.ref_shift_hour + vue silver.v_incident. Le build REFUSE la suppression si une
+      seule ligne viole la règle.
+    validation: VALIDE
+  - id: R16-DROP-ACTION-TYPE
+    version: 2
+    kind: SUPPRESSION_COLONNE
+    justification: >-
+      `action_type` est fonction de `maintenance_type` (dépendance transitive) : déplacé dans
+      silver.ref_maintenance_type. Confirmé (Q7) : uniquement proactif et réactif. Refus du build si une
+      ligne viole la correspondance.
+    validation: VALIDE
+  - id: R17-KEEP-DESCRIPTION
+    version: 2
+    kind: NORMALISATION
+    justification: >-
+      `description` est CONSERVÉE (v1 la supprimait en la jugeant dérivable). Réponse Q8 : le libellé est
+      saisi à la main, il peut donc différer du modèle observé à l'avenir ; il porte une information propre.
+      Le taux de conformité au modèle habituel est seulement journalisé à titre informatif.
+    validation: VALIDE
+  # ------------------------------------------------------------------ déduplication
+  - id: R18-DEDUP-COPY
+    version: 1
+    kind: DEDUPLICATION
+    justification: >-
+      Même `row_checksum` (SHA-256 des valeurs source, règle json-values-v1, qui inclut la machine et
+      l'horodatage) = mêmes valeurs source : la même observation livrée plusieurs fois (réingestion du même
+      fichier). Une seule ligne Silver ; TOUTES les lignes Bronze restent liées dans les tables *_source et
+      chaque ligne absorbée est inscrite dans silver.dedup_log.
+    validation: VALIDE
+  - id: R19-DEDUP-NEAR
+    version: 1
+    kind: DEDUPLICATION
+    justification: >-
+      Politique `pending` (non active) : même (machine, horodatage) mais valeurs différentes = conflit mis
+      EN_ATTENTE, exclu de la vue publiée. Remplacée par keep_last_v1 après la réponse Q1.
+    validation: SANS_OBJET
+  - id: R19b-CONSOLIDATE-MEAN
+    version: 1
+    kind: DEDUPLICATION
+    justification: >-
+      Politique `mean_v1` (non active) : moyenne des valeurs présentes du groupe. Écartée par le métier (Q1 :
+      la valeur à conserver est la dernière reçue).
+    validation: SANS_OBJET
+  - id: R19c-KEEP-LAST
+    version: 2
+    kind: DEDUPLICATION
+    justification: >-
+      Réponse Q1 : à même (machine, horodatage) mais valeurs différentes, on garde la DERNIÈRE REÇUE, et pour une
+      cellule vide de cette ligne, la dernière valeur NON VIDE reçue avant elle (v1 gardait la ligne entière, NULL
+      compris). « Dernière » = dernier lot d'ingestion puis dernière position dans le fichier source (l'ordre du
+      fichier est l'ordre de réception). Chaque ligne remplacée est inscrite dans silver.dedup_log (décision
+      ABSORBE_REMPLACE) et reste liée à la ligne Silver dans silver.telemetry_source ; chaque cellule complétée
+      est inscrite dans silver.value_override avec la ligne Bronze d'où vient la valeur.
+    validation: VALIDE
+  # ------------------------------------------------------------------ corrections et contrôles
+  - id: R20-NO-IMPUTATION
+    version: 2
+    kind: IMPUTATION
+    justification: >-
+      Aucune estimation n'est écrite dans silver.telemetry : les valeurs observées et les NULL d'origine sont
+      intacts et expliqués dans silver.missing_value. Les estimations du temps B vivent dans une table séparée
+      (silver.measurement_estimate, règle R27).
+    validation: VALIDE
+  - id: R21-CHECK-CAPACITY
+    version: 2
+    kind: CONTROLE
+    justification: >-
+      Signale les relevés où pieces_produced dépasse max_hourly_capacity_pieces. Réponse Q4 : la capacité est une
+      indication constructeur, pas forcément respectée sur site. Ce n'est donc PAS une anomalie : aucune valeur
+      modifiée, aucune borne imposée.
+    validation: VALIDE
+  - id: R22-CHECK-CLIPPING
+    version: 2
+    kind: CONTROLE
+    justification: >-
+      Signale les valeurs exactement égales aux extrêmes observés. Réponse Q5 : les bornes min/max sont celles
+      des capteurs, donc potentiellement fausses, surtout les limites hautes. Elles ne sont jamais utilisées
+      pour rejeter ou écrêter une valeur ; le signalement sert à la revue.
+    validation: VALIDE
+  - id: R25-MAINT-MACHINE-FROM-INCIDENT
+    version: 1
+    kind: CORRECTION
+    justification: >-
+      Réponse Q3 : la source de vérité est le relevé d'incident. Pour une intervention liée à un incident,
+      `machine_code` est remplacé par la machine de l'incident. Chaque remplacement est inscrit dans
+      silver.value_override (valeur source, valeur Silver, ligne Bronze) ; la cohérence est ensuite imposée
+      par une clé étrangère composite (related_incident_id, machine_code) -> incident.
+    validation: VALIDE
+  - id: R24-CHECK-FD
+    version: 2
+    kind: CONTROLE
+    justification: >-
+      Contrôle des dépendances fonctionnelles qui fondent la 3FN (équipe, type d'action, nom -> badge
+      d'opérateur). Un badge partagé par plusieurs noms est une erreur de saisie ou un échange de badges (Q10).
+    validation: VALIDE
+  - id: R26-CHECK-INCIDENT-TYPE
+    version: 1
+    kind: CONTROLE
+    justification: >-
+      Réponse Q9 : un incident a toujours au moins un type. Signale les incidents dont tous les drapeaux
+      `type_*` sont à 0 ou absents (aucune ligne n'est modifiée ni rejetée).
+    validation: VALIDE
+  # ------------------------------------------------------------------ temps B : imputation
+  - id: R27-IMPUTE-LOCF
+    version: 2
+    kind: IMPUTATION
+    justification: >-
+      Réponse Q11 : une absence de mesure vient d'un capteur défaillant, elle est remplie par le plus proche
+      voisin ANTÉRIEUR (dernière valeur connue, même machine, même variable). Strictement causal : seules des
+      observations antérieures sont utilisées (aucune fuite du futur pour la prédiction à 48 h). Écrite dans
+      silver.measurement_estimate avec la source, l'âge de la valeur reportée et was_missing ; la valeur
+      d'origine reste NULL dans silver.telemetry. v2 : sauf si la machine est à l'arrêt (R29).
+    validation: VALIDE
+  - id: R28-IMPUTE-MAX-GAP
+    version: 2
+    kind: CONTROLE
+    justification: >-
+      Réponse Q15 : PAS de plafond de durée du report (v1 posait 24 h par hypothèse). L'âge de chaque valeur
+      reportée reste enregistré (gap_hours) : un consommateur peut filtrer s'il le souhaite. Le contrôle
+      journalise la plus longue durée reportée.
+    validation: VALIDE
+  - id: R29-IMPUTE-SKIP-STOPPED
+    version: 1
+    kind: CONTROLE
+    justification: >-
+      Le métier autorise à supposer la machine à l'arrêt quand elle est en maintenance (observed_at dans
+      [maintenance_at, maintenance_at + duration_hours[) OU quand sa production est à 0. Une mesure absente
+      pendant un arrêt est « sans objet » : elle n'est PAS estimée (la pression d'une machine arrêtée n'est pas
+      « la dernière pression de marche »). Chaque cellule laissée vide est inscrite dans silver.imputation_skip
+      avec la raison.
+    validation: VALIDE
+  - id: R30-IMPUTE-BREAK-ON-STOP
+    version: 2
+    kind: CONTROLE
+    justification: >-
+      Réponse Q18 : sans plafond de durée, on NE reporte PAS une mesure antérieure à un arrêt au-delà de cet
+      arrêt (la machine a changé de régime). La cellule reste vide, raison RUPTURE_APRES_ARRET dans
+      silver.imputation_skip.
+    validation: VALIDE
+  - id: R31-UNPLANNED-STOP-VIEW
+    version: 2
+    kind: DERIVATION
+    justification: >-
+      Réponse Q16 : un arrêt machine non planifié (une panne) est une intervention RÉACTIVE. Réponse Q17 : la date
+      de l'arrêt est le DÉBUT DE L'INCIDENT lié. La vue silver.v_arret_non_planifie expose `debut_arret` (début de
+      l'incident) ainsi que le début et la fin de l'intervention ; aucun label n'est produit en Silver.
+    validation: VALIDE

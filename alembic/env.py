@@ -5,6 +5,7 @@ from sqlalchemy import create_engine, pool
 
 from alembic import context
 from bronze.models import Base  # importe tous les modèles : remplit Base.metadata
+import silver.models  # noqa: F401  (enregistre les tables du schéma silver dans Base.metadata)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -18,15 +19,16 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+SCHEMAS = {"bronze", "silver"}
+
+
 def include_name(name, type_, parent_names):
-    """Limite l'autogénération au schéma `bronze` et à ses tables déclarées."""
+    """Limite l'autogénération aux schémas `bronze` et `silver` et à leurs tables déclarées."""
     if type_ == "schema":
-        return name in (None, "bronze")
+        return name in (None, *SCHEMAS)
     if type_ == "table":
-        return (
-            parent_names["schema_name"] == "bronze"
-            and f"bronze.{name}" in target_metadata.tables
-        )
+        schema = parent_names["schema_name"]
+        return schema in SCHEMAS and f"{schema}.{name}" in target_metadata.tables
     return True
 
 

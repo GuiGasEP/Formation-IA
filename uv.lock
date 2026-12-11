@@ -457,6 +457,7 @@ dependencies = [
     { name = "matplotlib" },
     { name = "pandas" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pyyaml" },
     { name = "sqlalchemy" },
     { name = "sqlglot" },
 ]
@@ -473,6 +474,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.11.2" },
     { name = "pandas", specifier = ">=3.1.2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.10" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "sqlalchemy", specifier = ">=2.1.10" },
     { name = "sqlglot", specifier = ">=30.40.0" },
 ]
