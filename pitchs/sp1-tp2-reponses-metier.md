@@ -31,6 +31,8 @@
 | Q16 | Signal d'un arrêt non planifié | Une **intervention réactive** | Vue `v_arret_non_planifie` | Appliqué |
 | Q17 | Date de l'arrêt | Le **début de l'incident** | Colonne `debut_arret` de la vue | Appliqué |
 | Q18 | Continuité après un arrêt | **Ne pas reporter** | Cellules laissées vides, raison `RUPTURE_APRES_ARRET` | Appliqué |
+| Q19 | Le début de l'incident est-il l'arrêt ? | **À poser** (né des figures) | Aucun changement tant que le métier n'a pas répondu | Ouverte, non bloquante |
+| Q20 | Début du poste du matin | **À poser** (né des figures) | Aucun changement : `shift` suit le référentiel (Q6) | Ouverte, non bloquante |
 
 ---
 
@@ -194,7 +196,7 @@
 ## Q17 · Date d'un arrêt non planifié
 
 - **Question posée :** pour construire « panne dans les 48 h », quelle est la **date** de l'arrêt : le début de l'intervention réactive (`maintenance_at`), ou l'incident qui lui est lié ?
-- **Pourquoi elle comptait :** l'incident lié précède l'intervention de plusieurs jours (de 1,5 à 102 jours dans les données). Une fenêtre de 48 h ne donne pas la même cible selon la date choisie.
+- **Pourquoi elle comptait :** l'incident lié précède l'intervention de plusieurs jours (de 1,7 à 102,7 jours dans les données). Une fenêtre de 48 h ne donne pas la même cible selon la date choisie.
 - **Réponse du métier (16 h) :** *le début de l'incident.*
 - **Décision appliquée :** règle **R31-UNPLANNED-STOP-VIEW** v2 (validée). La vue expose **`debut_arret`** = date et heure (UTC) de l'**incident** lié ; les 25 arrêts ont une date. Le début et la fin de l'intervention restent disponibles (`debut_intervention`, `fin_intervention`) à titre d'information. C'est `debut_arret` qui sert de référence pour « panne dans les 48 h » au Gold.
 - **À savoir :** l'incident est une déclaration d'opérateur ; l'arrêt réel peut précéder ou suivre ce signalement. C'est la définition retenue par le métier, pas une mesure de l'arrêt.
@@ -206,6 +208,19 @@
 - **Pourquoi elle comptait :** sans plafond de durée (Q15), cette valeur peut être très ancienne, et la machine a changé de régime (redémarrage, remplacement d'un capteur lors d'une maintenance).
 - **Réponse du métier (16 h) :** *ne pas reporter.*
 - **Décision appliquée :** règle **R30-IMPUTE-BREAK-ON-STOP** v2 (validée) : la cellule reste **vide**, raison `RUPTURE_APRES_ARRET` dans `silver.imputation_skip`. 6 cellules concernées. Le notebook contrôle qu'aucune estimation ne traverse un arrêt.
+
+## Q19 · Le début de l'incident est-il bien celui de l'arrêt ? (question née des figures, à poser)
+
+- **D'où elle vient :** l'exploration visuelle du notebook (§11b.9, figure 15) compare un indice d'anomalie des capteurs (température et tension en hausse, pression en baisse) autour du début d'incident des 25 pannes à des dates témoins (même machine, même heure du jour). Avant le début d'incident, les deux courbes se confondent. Après, celle des pannes s'écarte, avec des sommets vers +21 h et +46 h ; 6 pannes sur 25 (24 %) ont leur pic entre 44 h et 50 h, contre 6 % des témoins.
+- **Pourquoi elle compte :** par Q17, `debut_arret` est le début de l'incident et sert de date à la cible « panne dans 48 h ». Si les capteurs ne dérivent qu'**après** cette date, ils ne peuvent pas la prévoir.
+- **Question au métier :** l'incident lié est-il l'arrêt de la machine, ou un premier symptôme (l'arrêt survenant ensuite) ? Le lien `related_incident_id` désigne-t-il bien l'incident qui a **provoqué** l'intervention ? (Le délai incident -> intervention va de 1,7 à 102,7 jours, il augmente avec le temps, et les couples se suivent dans le même ordre.)
+- **Statut :** exploratoire (25 pannes, indice choisi à la main, fenêtre de 44 à 50 h repérée après coup). Aucune règle Silver n'est modifiée ; la décision Q17 reste appliquée jusqu'à réponse.
+
+## Q20 · Début du poste du matin (question née des figures, à poser)
+
+- **D'où elle vient :** la figure 06 (§11b.3) montre que la production passe de ~29 à ~58 pièces/h à **05:00** UTC du lundi au samedi, alors que le référentiel place le début du poste du matin à **06:00** (Q6 : « toujours aux mêmes heures »).
+- **Question au métier :** le poste du matin démarre-t-il bien à 06:00 UTC, ou la production démarre-t-elle une heure plus tôt (préparation, décalage d'heure) ?
+- **Statut :** aucun changement ; `shift` suit le référentiel confirmé en Q6.
 
 ---
 

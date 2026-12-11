@@ -176,7 +176,9 @@ make silver-build batch=<UUID>,<UUID>         # ... ou depuis des lots choisis
 make silver-impute                            # relance seulement le temps B sur le Silver courant
 ```
 
-La variable `SILVER_PSEUDONYM_SALT` est obligatoire (voir [`.env.example`](.env.example)). Les artefacts d'une construction (manifeste, journaux, registres, figures) sont écrits dans `artifacts/silver/<silver_run_id>/` (non versionné).
+La variable `SILVER_PSEUDONYM_SALT` est obligatoire (voir [`.env.example`](.env.example)). Les artefacts d'une construction (manifeste, journaux, registres) sont écrits dans `artifacts/silver/<silver_run_id>/` (non versionné).
+
+**Visuels :** l'exécution du notebook enregistre 15 figures dans `artifacts/silver/figures/` (non versionné) : schéma du modèle, bilan Bronze → Silver, doublons, une machine autour d'une panne, distributions, rythme de production, corrélations, incidents, maintenances, frise des événements, signal avant et après une panne (§11b), absences, imputation et pannes. Chaque figure est suivie, dans le notebook, de sa lecture (ce que l'on voit, ce que ça implique).
 
 **Questions et réponses du métier :** [`pitchs/sp1-tp2-reponses-metier.md`](pitchs/sp1-tp2-reponses-metier.md) consigne chaque question, les réponses du 11 décembre, la décision appliquée et où la vérifier. Toutes les questions sont répondues et plus aucune règle n'attend de validation : la construction du Silver est `PUBLIE` (statut calculé à partir de `config/silver/rules.yml`). Les pannes (arrêts non planifiés) sont les interventions réactives, datées au début de l'incident lié (vue `silver.v_arret_non_planifie`).
 
