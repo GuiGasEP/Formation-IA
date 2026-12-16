@@ -121,6 +121,7 @@ Un [`Makefile`](Makefile) regroupe les commandes ci-dessus :
 .
 ├── Bronze.ipynb              # notebook de l'atelier Bronze (exécuté)
 ├── Silver.ipynb              # notebook de l'atelier Silver (exécuté)
+├── Gold.ipynb                # atelier DVC (partie I) puis construction du Gold (partie II, exécutée)
 ├── bronze/
 │   ├── contract.py           # fichiers, champs, volumes attendus, versions des règles
 │   ├── sources.py            # lecture CSV en flux, extraction des INSERT (sqlglot)
@@ -135,6 +136,12 @@ Un [`Makefile`](Makefile) regroupe les commandes ci-dessus :
 │   ├── rules.py              # conversions pures texte -> type (sans accès base)
 │   ├── build.py              # lecture Bronze, transformation, chargement, bilan (CLI : --check)
 │   └── impute.py             # temps B : estimations causales (dernière valeur connue antérieure)
+├── gold/
+│   ├── contract.py           # grain, horizon 48 h, consolidation, coupures, changelog, questions ouvertes
+│   ├── build.py              # lecture seule du Silver, variables causales, label, partition, manifeste
+│   ├── diagnostics.py        # ce que les données permettent d'apprendre (censure, signal, redondance)
+│   ├── evaluation.py         # folds temporels et métriques par alerte
+│   └── documentation.py      # dictionnaire des données et fiche du dataset
 ├── config/silver/rules.yml   # contrat des règles Silver (versionné)
 ├── alembic/                  # migrations versionnées
 ├── datas/                    # sources (CSV et SQL)
@@ -181,6 +188,26 @@ La variable `SILVER_PSEUDONYM_SALT` est obligatoire (voir [`.env.example`](.env.
 **Visuels :** l'exécution du notebook enregistre 15 figures dans `artifacts/silver/figures/` (non versionné) : schéma du modèle, bilan Bronze → Silver, doublons, une machine autour d'une panne, distributions, rythme de production, corrélations, incidents, maintenances, frise des événements, signal avant et après une panne (§11b), absences, imputation et pannes. Chaque figure est suivie, dans le notebook, de sa lecture (ce que l'on voit, ce que ça implique).
 
 **Questions et réponses du métier :** [`pitchs/sp1-tp2-reponses-metier.md`](pitchs/sp1-tp2-reponses-metier.md) consigne chaque question, les réponses du 11 décembre, la décision appliquée et où la vérifier. Toutes les questions sont répondues et plus aucune règle n'attend de validation : la construction du Silver est `PUBLIE` (statut calculé à partir de `config/silver/rules.yml`). Les pannes (arrêts non planifiés) sont les interventions réactives, datées au début de l'incident lié (vue `silver.v_arret_non_planifie`).
+
+## 🥇 La couche Gold (« panne dans les 48 h », versionnée avec DVC)
+
+La partie II de [`Gold.ipynb`](Gold.ipynb) construit le Gold (version `48h-v2`) à partir du dernier run Silver `SUCCEEDED` et `PUBLIE`, avec le package `gold/`. Le Silver n'est jamais modifié. Chaque décision y est justifiée par une mesure faite dans le notebook.
+
+| Principe | Mise en œuvre et **pourquoi** |
+| --- | --- |
+| **Grain et cible** | Une ligne = une machine × une heure UTC. `label = 1` si un arrêt non planifié (`debut_arret`, `silver.v_arret_non_planifie`) débute dans ]t ; t + 48 h]. |
+| **Consolidation de 103 jours** | Le délai incident → intervention va de 1,7 à 102,7 jours et croît avec le temps : un arrêt récent n'est pas encore connu. Avec 0 h (v1), la fin de l'historique recevait de **faux labels 0**. `load_silver` refuse de construire si ce délai dépasse la consolidation. |
+| **Labels pas mûrs** | Fenêtre + consolidation dépassant la fin de l'historique (28 % des lignes) : fichier **à part** (`gold_non_mur.parquet`, label `NULL`), jamais forcé à 0. |
+| **Partition `en_panne`** | De `debut_arret` à la fin de l'intervention (49 jours en moyenne, 19 % des lignes) : pas d'alerte voulue sur une machine déjà déclarée en panne, et `0` n'y veut dire que « pas de nouvelle panne ». Réversible (colonne `panne_en_cours`). La télémétrie n'y diffère pas de façon mesurable : ce n'est **pas** l'argument. |
+| **Variables causales (135)** | Télémétrie à t, fenêtres passées 6/24/48 h, delta et pente 24 h, **z-scores par machine** (référence 30 jours arrêtée 48 h avant t), incidents passés (tous), historique de maintenance, **usure**, attributs machine, indicateurs de qualité. Preuve : recalcul sur un Silver **tronqué** (télémétrie, incidents, maintenances et arrêts connus à t₀) + recalculs indépendants. |
+| **Exclusions** | Nom, badge, identifiant de l'opérateur, `shift`, commentaires, identifiants de traçabilité : jamais lus. Aucune variable d'heure ou de jour (elle reconstruirait l'équipe). `machine_code`, `prediction_id`, `episode_id`, `panne_en_cours`, `partition` ne sont jamais des variables. |
+| **Découpage** | `train` (12,7 pannes) / `val` (4) / `test` (4), coupures 2025-10-01 et 2026-01-01, zones `purge` de 48 h avant chaque coupure. `episode_id` permet une validation croisée par épisode. |
+| **Jeu réduit** | 121 variables sur 135 (|corr| ≤ 0,95, train, **sans le label**) déclaré dans le manifeste. |
+| **Évaluation** | `gold.evaluation` : folds temporels extensibles et métriques **par alerte** (pannes détectées, avance, fausses alertes par mois). L'exactitude est trompeuse (~1 % de positifs). |
+| **Documentation** | Avec chaque version, dans le dépôt isolé : `GOLD_CARD.md` (fiche), `gold_dictionary.csv` (une ligne par colonne : rôle, description, pourquoi), `gold_manifest.json` (partitions, constats, limites, questions ouvertes, changelog). |
+| **Versionnement** | Dépôt Git + DVC **isolé** `artifacts/gold_dvc/indusense_gold/` (non versionné ici) : pointeurs `.dvc`, documents et instantané de la recette dans Git, octets dans le cache et la réserve locale `artifacts/gold_dvc/gold_store/`. Tags `gold-48h-v1` et `gold-48h-v2`. DVC n'est **pas** initialisé dans ce projet. |
+
+**Limites à garder en tête :** 25 arrêts seulement ; aucun signe avant-coureur net de la télémétrie avant `debut_arret` (moyennes sur 24 h) ; le meilleur pouvoir de séparation vient de l'historique de maintenance, **à comprendre avec le métier** ; les lignes positives voisines ne sont pas indépendantes. Les questions ouvertes sont listées dans la fiche.
 
 ## 🔍 Quelques constats sur les données
 
